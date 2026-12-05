@@ -508,10 +508,11 @@ pub fn surfaceInit(surface: *apprt.Surface) !void {
 /// This is called just prior to spinning up the renderer
 /// thread for final main thread setup requirements.
 pub fn finalizeSurfaceInit(self: *const OpenGL, surface: *apprt.Surface) !void {
-    _ = self;
     // Offscreen keeps its context current on the app thread, which draws.
     if (isOffscreenSurface(surface)) return;
-    if (comptime is_embedded) leaveEmbedded();
+    if (comptime is_embedded) {
+        if (!self.linux_host) leaveEmbedded();
+    }
 }
 
 /// Callback called by renderer.Thread when it begins.
@@ -547,8 +548,6 @@ pub fn threadEnter(self: *const OpenGL, surface: *apprt.Surface) !void {
 
 /// Callback called by renderer.Thread when it exits.
 pub fn threadExit(self: *const OpenGL) void {
-    _ = self;
-
     switch (apprt.runtime) {
         else => @compileError("unsupported app runtime for OpenGL"),
 
@@ -558,7 +557,7 @@ pub fn threadExit(self: *const OpenGL) void {
         },
 
         apprt.embedded => {
-            leaveEmbedded();
+            if (!self.linux_host) leaveEmbedded();
         },
     }
 }
@@ -570,7 +569,7 @@ pub fn displayRealized(self: *OpenGL) !void {
         // Generic OpenGL contexts are prepared by surfaceInit and threadEnter.
         // Linux GTK embedders explicitly call this while their recreated
         // GLArea context is current.
-        apprt.embedded => try prepareContext(null),
+        apprt.embedded => if (self.linux_host) try prepareContext(null),
 
         else => @compileError("unsupported app runtime for OpenGL"),
     }
@@ -669,10 +668,11 @@ pub fn surfaceSize(self: *const OpenGL) !struct { width: u32, height: u32 } {
         // Callback-backed embedders report their drawable size through the
         // surface. Linux GTK embedders draw into the current GLArea FBO, so
         // its viewport is authoritative instead.
-        if (!self.linux_host) if (embedded_state) |state| {
+        if (!self.linux_host) {
+            const state = embedded_state orelse return error.OpenGLContextNotCurrent;
             const size = try state.surface.getSize();
             return .{ .width = size.width, .height = size.height };
-        };
+        }
     }
     var viewport: [4]gl.c.GLint = undefined;
     gl.glad.context.GetIntegerv.?(gl.c.GL_VIEWPORT, &viewport);
@@ -792,9 +792,10 @@ fn presentWithOps(
     if (comptime is_embedded) {
         // GTK presents its GLArea FBO after the render callback returns.
         // Only callback-backed OpenGL platforms own a swap operation.
-        if (!self.linux_host) if (embedded_state) |state| {
+        if (!self.linux_host) {
+            const state = embedded_state orelse return error.OpenGLContextNotCurrent;
             state.platform.swap_buffers(state.platform.userdata);
-        };
+        }
     }
 }
 
@@ -844,6 +845,14 @@ test "Linux OpenGL restores dispatch after a callback surface unload" {
         try std.testing.expectEqual(@as(u32, 640), size.width);
         try std.testing.expectEqual(@as(u32, 480), size.height);
     }
+
+    // A callback-backed OpenGL surface without a current embedded context must
+    // still fail cleanly instead of reading the Linux host's GL viewport.
+    var callback_host: OpenGL = undefined;
+    callback_host.linux_host = false;
+    if (comptime offscreen_enabled) callback_host.offscreen = null;
+    embedded_state = null;
+    try std.testing.expectError(error.OpenGLContextNotCurrent, callback_host.surfaceSize());
 }
 
 test "OpenGL presentation preserves blit errors through state restoration" {
