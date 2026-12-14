@@ -31,6 +31,10 @@ pub const Mailbox = union(enum) {
     spsc: struct {
         queue: *Queue,
         wakeup: xev.Async,
+
+        /// Whether the surface is visible. This is latest-value state rather
+        /// than a queued message, so publishing it never waits for capacity.
+        visible: std.atomic.Value(bool) = .init(true),
     },
 
     /// Init the SPSC writer.
@@ -104,6 +108,14 @@ pub const Mailbox = union(enum) {
                 .{ .instant = {} },
             ) > 0,
         };
+    }
+
+    /// Publish the surface visibility. Never blocks, even if the queue is full.
+    pub fn publishVisible(self: *Mailbox, visible: bool) void {
+        switch (self.*) {
+            .spsc => |*v| if (v.visible.swap(visible, .acq_rel) == visible) return,
+        }
+        self.notify();
     }
 
     /// Notify that there are new messages. This may be a noop depending

@@ -1648,8 +1648,23 @@ fn applyVisible(
     self.flags.visible = value;
     self.setQosClass();
 
-    // Timers are intentionally left armed across visibility changes. Their
-    // callbacks already consult this renderer-owned flag.
+    // The draw timer is intentionally left armed across visibility changes; its
+    // callback already consults this renderer-owned flag. The cursor timer ends
+    // itself on its next tick while hidden, so restart it here.
+    if (value and self.flags.focused and !self.externalDrainActive()) self.startCursorTimer();
+}
+
+fn startCursorTimer(self: *Thread) void {
+    if (self.cursor_c.state() == .active) return;
+    self.flags.cursor_blink_visible = true;
+    self.cursor_h.run(
+        &self.loop,
+        &self.cursor_c,
+        cursorBlinkInterval(),
+        Thread,
+        self,
+        cursorTimerCallback,
+    );
 }
 
 fn applyRendererRealized(
@@ -1710,17 +1725,7 @@ fn applyFocused(self: *Thread, value: bool, external_drain: bool) !void {
         return;
     }
 
-    if (self.cursor_c.state() != .active) {
-        self.flags.cursor_blink_visible = true;
-        self.cursor_h.run(
-            &self.loop,
-            &self.cursor_c,
-            cursorBlinkInterval(),
-            Thread,
-            self,
-            cursorTimerCallback,
-        );
-    }
+    self.startCursorTimer();
 }
 
 fn applyDisplayID(self: *Thread, value: u32) !void {
@@ -3210,6 +3215,14 @@ fn cursorTimerCallback(
         return .disarm;
     };
     if (t.externalDrainActive()) return .disarm;
+
+    // A hidden surface has no cursor to blink, even if the embedder keeps it
+    // focused. applyVisible restarts the timer. End on the visible phase, since
+    // the embedder can still capture a hidden surface.
+    if (!t.flags.visible) {
+        t.flags.cursor_blink_visible = true;
+        return .disarm;
+    }
 
     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
     t.wakeup.notify() catch {};

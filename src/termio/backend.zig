@@ -72,6 +72,17 @@ pub const Backend = union(Kind) {
         }
     }
 
+    pub fn visibilityChanged(
+        self: *Backend,
+        td: *termio.Termio.ThreadData,
+        visible: bool,
+    ) void {
+        switch (self.*) {
+            .exec => |*exec| exec.visibilityChanged(td, visible),
+            .manual => {},
+        }
+    }
+
     pub fn resize(
         self: *Backend,
         grid_size: renderer.GridSize,

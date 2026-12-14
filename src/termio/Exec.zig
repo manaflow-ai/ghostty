@@ -270,12 +270,33 @@ pub fn focusGained(
     _ = self;
 
     assert(td.backend == .exec);
+    td.backend.exec.focused = focused;
+    syncTermiosTimer(td);
+}
+
+pub fn visibilityChanged(
+    self: *Exec,
+    td: *termio.Termio.ThreadData,
+    visible: bool,
+) void {
+    _ = self;
+
+    assert(td.backend == .exec);
+    if (td.backend.exec.visible == visible) return;
+    td.backend.exec.visible = visible;
+    syncTermiosTimer(td);
+}
+
+/// Poll termios only while the surface is both focused and visible. An
+/// embedder can keep a hidden surface focused (cmux does for the main pane of
+/// every background workspace), and nobody can see its password indicator.
+fn syncTermiosTimer(td: *termio.Termio.ThreadData) void {
     const execdata = &td.backend.exec;
 
     // Windows has no termios, so there is nothing to poll.
     if (comptime builtin.os.tag == .windows) return;
 
-    if (!focused) {
+    if (!execdata.focused or !execdata.visible) {
         // Flag the timer to end on the next iteration. This is
         // a lot cheaper than doing full timer cancellation.
         execdata.termios_timer_running = false;
@@ -574,6 +595,10 @@ pub const ThreadData = struct {
     termios_timer: xev.Timer,
     termios_timer_c: xev.Completion = .{},
     termios_timer_running: bool = true,
+
+    /// Surface state that decides whether the termios timer runs.
+    focused: bool = true,
+    visible: bool = true,
 
     /// The last known termios mode. Used for change detection
     /// to prevent unnecessary locking of expensive mutexes.
@@ -3656,4 +3681,44 @@ test "execCommand windows: direct command is passed through unchanged" {
     try testing.expectEqual(2, result.len);
     try testing.expectEqualStrings("C:\\tools\\foo.exe", result[0]);
     try testing.expectEqualStrings("arg with spaces", result[1]);
+}
+
+test "termios timer stops while hidden and restarts on reveal" {
+    const testing = std.testing;
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var pty = try Pty.open(.{});
+    defer pty.deinit();
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+
+    var td: termio.Termio.ThreadData = undefined;
+    td.loop = &loop;
+    td.backend = .{ .exec = undefined };
+    const exec = &td.backend.exec;
+    exec.read_thread_fd = pty.master;
+    exec.termios_mode = try pty.getMode();
+    exec.termios_timer = try xev.Timer.init();
+    defer exec.termios_timer.deinit();
+    exec.termios_timer_c = .{};
+    exec.focused = true;
+    exec.visible = true;
+
+    var backend: Exec = undefined;
+    try backend.focusGained(&td, true);
+    try testing.expect(exec.termios_timer_c.state() == .active);
+
+    // Hidden but still focused, as cmux leaves background workspaces.
+    backend.visibilityChanged(&td, false);
+    // The pending tick ends the timer instead of arming the next one.
+    // Some backends spend a turn submitting the timer before it can fire.
+    for (0..4) |_| if (exec.termios_timer_c.state() == .active) try loop.run(.once);
+    try testing.expect(exec.termios_timer_c.state() != .active);
+
+    // Gaining focus while hidden must not start it again.
+    try backend.focusGained(&td, true);
+    try testing.expect(exec.termios_timer_c.state() != .active);
+
+    backend.visibilityChanged(&td, true);
+    try testing.expect(exec.termios_timer_c.state() == .active);
 }

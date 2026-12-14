@@ -5258,7 +5258,9 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
     // Surface lifecycle callbacks run on the embedder's UI executor. Publish
     // idempotent state through the renderer thread's coalesced latest-value
     // path so a full mailbox or wedged renderer can never park that executor.
+    // The IO mailbox gets the same treatment.
     self.renderer_thread.publishVisible(visible);
+    self.io.mailbox.publishVisible(visible);
     try self.queueRender();
 }
 
