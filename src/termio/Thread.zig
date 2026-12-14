@@ -309,6 +309,9 @@ fn drainMailbox(
         return;
     }
 
+    // Latest-value state, applied first so a failing message cannot skip it.
+    io.backend.visibilityChanged(data, cb.io.mailbox.spsc.visible.load(.acquire));
+
     // This holds the mailbox lock for the duration of the drain. The
     // expectation is that all our message handlers will be non-blocking
     // ENOUGH to not mess up throughput on producers.
@@ -536,4 +539,56 @@ fn selectionScrollCallback(
     );
 
     return .disarm;
+}
+
+test "hiding a surface stops the termios timer even if the mailbox is full" {
+    const testing = std.testing;
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var pty = try @import("../pty.zig").Pty.open(.{});
+    defer pty.deinit();
+
+    var thread: Thread = undefined;
+    thread.loop = try xev.Loop.init(.{});
+    defer thread.loop.deinit();
+    thread.wakeup_c = .{};
+    thread.flags = .{};
+
+    var io: termio.Termio = undefined;
+    io.backend = .{ .exec = undefined };
+    var renderer_wakeup = try xev.Async.init();
+    defer renderer_wakeup.deinit();
+    io.renderer_wakeup = &renderer_wakeup;
+    io.mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer io.mailbox.deinit(testing.allocator);
+
+    var cb: CallbackData = .{ .self = &thread, .io = &io };
+    cb.data.loop = &thread.loop;
+    cb.data.backend = .{ .exec = undefined };
+    const exec = &cb.data.backend.exec;
+    exec.read_thread_fd = pty.master;
+    exec.termios_mode = try pty.getMode();
+    exec.termios_timer = try xev.Timer.init();
+    defer exec.termios_timer.deinit();
+    exec.termios_timer_c = .{};
+    exec.focused = true;
+    exec.visible = true;
+
+    const mailbox = &io.mailbox.spsc;
+    mailbox.wakeup.wait(&thread.loop, &thread.wakeup_c, CallbackData, &cb, wakeupCallback);
+    try io.backend.focusGained(&cb.data, true);
+    try testing.expect(exec.termios_timer_c.state() == .active);
+
+    // Nothing drains the queue here, so a blocking publish would never return.
+    while (mailbox.queue.push(global.io(), .{ .linefeed_mode = false }, .{ .instant = {} }) > 0) {}
+    io.mailbox.publishVisible(false);
+
+    // The wakeup, then the tick that ends the timer. Some backends spend a
+    // turn submitting the timer before it can fire.
+    for (0..4) |_| if (exec.termios_timer_c.state() == .active) try thread.loop.run(.once);
+    try testing.expect(exec.termios_timer_c.state() != .active);
+
+    io.mailbox.publishVisible(true);
+    try thread.loop.run(.once);
+    try testing.expect(exec.termios_timer_c.state() == .active);
 }
