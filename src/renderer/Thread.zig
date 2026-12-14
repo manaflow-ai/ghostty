@@ -3395,3 +3395,40 @@ const Compression = struct {
         };
     }
 };
+
+test "cursor blink timer stops while hidden and restarts on reveal" {
+    var t: Thread = undefined;
+    t.loop = try xev.Loop.init(.{});
+    defer t.loop.deinit();
+    t.wakeup = try xev.Async.init();
+    defer t.wakeup.deinit();
+    t.cursor_h = try xev.Timer.init();
+    defer t.cursor_h.deinit();
+    t.cursor_c = .{};
+    // Focused throughout, as cmux leaves the main pane of a hidden workspace.
+    t.flags = .{};
+
+    t.cursor_h.run(
+        &t.loop,
+        &t.cursor_c,
+        cursorBlinkInterval(),
+        Thread,
+        &t,
+        cursorTimerCallback,
+    );
+    try std.testing.expect(t.cursor_c.state() == .active);
+
+    var visibility = VisibilityDrainState.init(true);
+    t.flags.cursor_blink_visible = false;
+    t.applyVisible(&visibility, false);
+    // The pending tick ends the timer instead of arming the next one.
+    // Some backends spend a turn submitting the timer before it can fire.
+    for (0..4) |_| if (t.cursor_c.state() == .active) try t.loop.run(.once);
+    try std.testing.expect(t.cursor_c.state() != .active);
+    // A capture of the hidden surface still shows its cursor.
+    try std.testing.expect(t.flags.cursor_blink_visible);
+
+    t.applyVisible(&visibility, true);
+    try std.testing.expect(t.cursor_c.state() == .active);
+    try std.testing.expect(t.flags.cursor_blink_visible);
+}
