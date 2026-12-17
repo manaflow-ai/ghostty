@@ -4472,7 +4472,7 @@ pub fn preeditCallback(self: *Surface, preedit_: ?[]const u8) !void {
     var codepoints: std.ArrayList(Codepoint) = .empty;
     defer codepoints.deinit(self.alloc);
     while (it.nextCodepoint()) |cp| {
-        const width: usize = @intCast(unicode.table.get(cp).width);
+        const width: usize = @intCast(unicode.table.get(cp).effectiveWidth(self.io.terminal.east_asian_ambiguous_width));
 
         // I've never seen a preedit text with a zero-width character. In
         // theory its possible but we can't really handle it right now.

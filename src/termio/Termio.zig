@@ -213,6 +213,7 @@ pub const DerivedConfig = struct {
     osc_color_report_format: configpkg.Config.OSCColorReportFormat,
     clipboard_write: configpkg.ClipboardAccess,
     enquiry_response: []const u8,
+    east_asian_ambiguous_width: bool,
 
     pub fn init(
         alloc_gpa: Allocator,
@@ -252,6 +253,7 @@ pub const DerivedConfig = struct {
             .osc_color_report_format = config.@"osc-color-report-format",
             .clipboard_write = config.@"clipboard-write",
             .enquiry_response = try alloc.dupe(u8, config.@"enquiry-response"),
+            .east_asian_ambiguous_width = config.@"east-asian-ambiguous-width" == .wide,
 
             // This has to be last so that we copy AFTER the arena allocations
             // above happen (Zig assigns in order).
@@ -324,6 +326,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
             .rows = grid_size.rows,
             .max_scrollback = opts.full_config.@"scrollback-limit",
             .default_modes = default_modes,
+            .east_asian_ambiguous_width = opts.config.east_asian_ambiguous_width,
             .default_cursor_style = opts.config.cursor_style,
             .default_cursor_blink = opts.config.cursor_blink,
             .colors = .{
@@ -614,6 +617,7 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     // Update the default palette.
     self.terminal.colors.palette.changeDefault(config.palette);
     self.terminal.flags.dirty.palette = true;
+    self.terminal.east_asian_ambiguous_width = config.east_asian_ambiguous_width;
 
     // Update all our other colors
     self.terminal.colors.background.default = config.background.toTerminalRGB();

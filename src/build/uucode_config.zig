@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 pub const fields = &config.mergeFields(config.fields, &.{
     .{ .name = "width", .type = u2 },
     .{ .name = "is_symbol", .type = bool },
+    .{ .name = "is_ambiguous_width", .type = bool },
 });
 pub const build_components = &config.mergeComponents(config.build_components, &.{
     .{
@@ -23,6 +24,11 @@ pub const build_components = &config.mergeComponents(config.build_components, &.
         .Impl = IsSymbolComponent,
         .inputs = &.{ "block", "general_category" },
         .fields = &.{"is_symbol"},
+    },
+    .{
+        .Impl = IsAmbiguousWidthComponent,
+        .inputs = &.{ "east_asian_width", "width", "block", "general_category" },
+        .fields = &.{"is_ambiguous_width"},
     },
 });
 
@@ -58,6 +64,7 @@ pub const tables = [_]config.Table{
             "grapheme_break_no_control",
             "is_symbol",
             "is_emoji_vs_base",
+            "is_ambiguous_width",
         },
     },
 };
@@ -137,6 +144,43 @@ const IsSymbolComponent = struct {
                 block[i] == .enclosed_alphanumeric_supplement or
                 block[i] == .miscellaneous_symbols_and_pictographs or
                 block[i] == .transport_and_map_symbols;
+        }
+    }
+};
+
+const IsAmbiguousWidthComponent = struct {
+    pub fn build(
+        comptime InputRow: type,
+        comptime Row: type,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        inputs: config.MultiSlice(InputRow),
+        rows: *config.MultiSlice(Row),
+        backing: anytype,
+        tracking: anytype,
+    ) !void {
+        _ = allocator;
+        _ = io;
+        _ = backing;
+        _ = tracking;
+
+        rows.len = config.num_code_points;
+        const items = rows.items(.is_ambiguous_width);
+        const east_asian_width = inputs.items(.east_asian_width);
+        const width = inputs.items(.width);
+        const block = inputs.items(.block);
+        const general_category = inputs.items(.general_category);
+
+        // Exclude zero-width ambiguous code points (combining marks, variation
+        // selectors), PUA (Nerd Fonts/Powerline), and box-drawing/block-element
+        // glyphs so TUI borders and prompts stay single-cell when wide mode is on.
+        for (0..config.num_code_points) |i| {
+            items[i] =
+                east_asian_width[i] == .ambiguous and
+                width[i] == 1 and
+                general_category[i] != .other_private_use and
+                block[i] != .box_drawing and
+                block[i] != .block_elements;
         }
     }
 };

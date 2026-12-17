@@ -79,6 +79,9 @@ colors: Colors,
 /// char CSI (ESC [ <n> b).
 previous_char: ?u21 = null,
 
+/// Whether East Asian Ambiguous width characters are treated as 2 cells wide.
+east_asian_ambiguous_width: bool = false,
+
 /// The modes that this terminal currently has active.
 modes: modespkg.ModeState = .{},
 
@@ -263,6 +266,9 @@ pub const Options = struct {
     /// will revert back to this state.
     default_modes: modespkg.ModePacked = .{},
 
+    /// Whether East Asian Ambiguous width characters are treated as 2 cells wide.
+    east_asian_ambiguous_width: bool = false,
+
     /// Cursor state restored by DECSCUSR default and RIS.
     default_cursor_style: Screen.CursorStyle = .block,
     default_cursor_blink: ?bool = false,
@@ -334,6 +340,7 @@ pub fn init(
         .pwd = .empty,
         .title = .empty,
         .colors = opts.colors,
+        .east_asian_ambiguous_width = opts.east_asian_ambiguous_width,
         .modes = .{
             .values = opts.default_modes,
             .default = opts.default_modes,
@@ -538,9 +545,10 @@ fn printSliceFast(self: *Terminal, cps: []const u32) !usize {
     // Hyperlinks require per-cell map bookkeeping.
     if (screen.cursor.hyperlink_id != 0) return 0;
 
-    // Codepoints in [0x10, 0xFF] are always narrow (width 1, matching
-    // the c <= 0xFF fast path in print) and can never interact with
-    // grapheme clustering (which requires a codepoint > 0xFF).
+    // Codepoints in [0x10, 0xFF] (or [0x10, 0x7F] when east_asian_ambiguous_width
+    // is enabled) are always narrow (width 1, matching the fast path in print)
+    // and can never interact with grapheme clustering (which requires a
+    // codepoint > 0xFF).
     //
     // Codepoints above 0xFF are batchable if their width is 1 or 2
     // (excluding zero-width characters such as combining marks, ZWJ,
@@ -556,14 +564,16 @@ fn printSliceFast(self: *Terminal, cps: []const u32) !usize {
     // the [0x10, 0xFF] range in that case (those never cluster).
     const allow_unicode = !grapheme_cluster or self.scrolling_region.left == 0;
 
-    // Codepoints in [0x10, 0xFF] are always narrow: print()
-    // hardcodes width 1 for c <= 0xFF (no width table lookup).
-    // They also can never interact with grapheme clustering,
-    // which print() only performs for c > 0xFF, so they're
-    // immediately eligible for the narrow fill with no further
-    // checks.
+    // Codepoints in [0x10, fast_max_cp] are always narrow: print() hardcodes
+    // width 1 for that range (no width table lookup). They also can never
+    // interact with grapheme clustering, which print() only performs for
+    // c > 0xFF, so they're immediately eligible for the narrow fill with no
+    // further checks.
+    const ambiguous_wide = self.east_asian_ambiguous_width;
+    const fast_max_cp: u32 = if (ambiguous_wide) 0x7F else 0xFF;
+
     const cp0 = cps[0];
-    if (cp0 <= 0xFF) {
+    if (cp0 <= fast_max_cp) {
         // C0 control characters (0x00-0x0F) aren't printable. The
         // stream never sends these (they're routed to execute), but
         // printSlice is a public API so defer to print() for safety.
@@ -573,6 +583,7 @@ fn printSliceFast(self: *Terminal, cps: []const u32) !usize {
             cps,
             grapheme_cluster,
             allow_unicode,
+            ambiguous_wide,
         );
     }
 
@@ -597,18 +608,20 @@ fn printSliceFast(self: *Terminal, cps: []const u32) !usize {
     // specialized at comptime by width class, so this switch selects
     // between the two instantiations rather than passing the width
     // through as an argument.
-    return switch (unicode.table.get(@intCast(cp0)).width) {
+    return switch (unicode.table.get(@intCast(cp0)).effectiveWidth(ambiguous_wide)) {
         1 => self.printSliceFill(
             .narrow,
             cps,
             grapheme_cluster,
             allow_unicode,
+            ambiguous_wide,
         ),
         2 => self.printSliceFill(
             .wide,
             cps,
             grapheme_cluster,
             allow_unicode,
+            ambiguous_wide,
         ),
         else => 0,
     };
@@ -633,13 +646,17 @@ const PrintSliceWidth = enum(u1) {
 
 /// Whether a codepoint above 0xFF is eligible for the batched print
 /// fast path with the given width class.
-inline fn printSliceEligible(cp: u32, comptime width: PrintSliceWidth) bool {
-    assert(cp > 0xFF);
+inline fn printSliceEligible(
+    cp: u32,
+    comptime width: PrintSliceWidth,
+    ambiguous_wide: bool,
+) bool {
+    if (!ambiguous_wide) assert(cp > 0xFF);
     if (comptime build_options.kitty_graphics) {
         if (cp == kitty.graphics.unicode.placeholder) return false;
     }
 
-    return unicode.table.get(@intCast(cp)).width == comptime @as(u2, switch (width) {
+    return unicode.table.get(@intCast(cp)).effectiveWidth(ambiguous_wide) == comptime @as(u2, switch (width) {
         .narrow => 1,
         .wide => 2,
     });
@@ -746,6 +763,7 @@ fn printSliceFill(
     cps: []const u32,
     grapheme_cluster: bool,
     allow_unicode: bool,
+    ambiguous_wide: bool,
 ) !usize {
     const screen: *Screen = self.screens.active;
 
@@ -777,11 +795,13 @@ fn printSliceFill(
         // codepoint outside that range several lanes at a time.
         // Anything else (including eligible unicode) proceeds via
         // the scalar loop below.
+        const fast_max_cp: u32 = if (ambiguous_wide) 0x7F else 0xFF;
+
         if (comptime width == .narrow) {
             if (simd.lanes(u32)) |lanes| {
                 const V = @Vector(lanes, u32);
                 const lo: V = @splat(0x10);
-                const hi: V = @splat(0xFF);
+                const hi: V = @splat(fast_max_cp);
                 while (idx + lanes <= cps.len) {
                     const v: V = cps[idx..][0..lanes].*;
                     const in_range = (v >= lo) & (v <= hi);
@@ -798,9 +818,9 @@ fn printSliceFill(
         while (idx < cps.len) : (idx += 1) {
             const cp = cps[idx];
             if (comptime width == .narrow) {
-                if (cp >= 0x10 and cp <= 0xFF) continue;
+                if (cp >= 0x10 and cp <= fast_max_cp) continue;
             }
-            if (cp > 0xFF and allow_unicode and printSliceEligible(cp, width)) {
+            if (cp > fast_max_cp and allow_unicode and printSliceEligible(cp, width, ambiguous_wide)) {
                 if (!grapheme_cluster) continue;
                 var state: uucode.grapheme.BreakState = .default;
                 if (unicode.graphemeBreak(@intCast(cps[idx - 1]), @intCast(cp), &state)) continue;
@@ -1332,7 +1352,8 @@ pub fn print(self: *Terminal, c: u21) !void {
     // non-single-width characters properly. We have a fast-path for
     // byte-sized characters since they're so common. We can ignore
     // control characters because they're always filtered prior.
-    const width: usize = if (c <= 0xFF) 1 else @intCast(unicode.table.get(c).width);
+    const fast_max_cp: u21 = if (self.east_asian_ambiguous_width) 0x7F else 0xFF;
+    const width: usize = if (c <= fast_max_cp) 1 else @intCast(unicode.table.get(c).effectiveWidth(self.east_asian_ambiguous_width));
 
     // Note: it is possible to have a width of "3" and a width of "-1" from
     // uucode.x's wcwidth. We should look into those cases and handle them
@@ -16254,4 +16275,72 @@ test "Terminal: glyph APC stores session glossary entries" {
 
     t.fullReset();
     try testing.expect(!t.glyph_glossary.contains(0xE0A0));
+}
+
+test "Terminal: east_asian_ambiguous_width narrow vs wide" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+
+    // Default (narrow): ※ occupies 1 cell
+    {
+        var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 2 });
+        defer t.deinit(alloc);
+
+        try t.print(0x203B); // ※
+        try t.print('h');
+        try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
+
+        const s = try t.plainString(alloc);
+        defer alloc.free(s);
+        try testing.expectEqualStrings("※h", s);
+    }
+
+    // Wide mode: ※, ①, ± occupy 2 cells via both print() and printSlice()
+    {
+        var t = try init(io_impl, alloc, .{
+            .cols = 10,
+            .rows = 2,
+            .east_asian_ambiguous_width = true,
+        });
+        defer t.deinit(alloc);
+
+        try t.print(0x203B); // ※
+        try t.print('h');
+        try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
+
+        const c0 = t.screens.active.pages.getCell(.{ .active = .{ .x = 0, .y = 0 } }).?.cell;
+        const c1 = t.screens.active.pages.getCell(.{ .active = .{ .x = 1, .y = 0 } }).?.cell;
+        const c2 = t.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 0 } }).?.cell;
+        try testing.expectEqual(pagepkg.Cell.Wide.wide, c0.wide);
+        try testing.expectEqual(pagepkg.Cell.Wide.spacer_tail, c1.wide);
+        try testing.expectEqual(@as(u21, 'h'), c2.codepoint());
+        try testing.expectEqual(pagepkg.Cell.Wide.narrow, c2.wide);
+
+        // printSlice() fast path must also widen Latin-1 ambiguous (±) and BMP (①)
+        try t.printSlice(&.{ 0x00B1, 0x2460, 'x' });
+        try testing.expectEqual(@as(size.CellCountInt, 8), t.screens.active.cursor.x);
+
+        // Box drawing (─) must remain narrow (1 cell)
+        try t.print(0x2500);
+        try testing.expectEqual(@as(size.CellCountInt, 9), t.screens.active.cursor.x);
+
+        // Line wrap when only 1 column remains for a wide ambiguous char
+        try t.print(0x203B); // ※ at col 9 -> wraps to row 1, col 2
+        try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+        try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
+
+        // Grapheme cluster mode: combining marks and variation selectors attach
+        // cleanly to a wide ambiguous base without breaking cell integrity.
+        t.modes.set(.grapheme_cluster, true);
+        try t.print(0x0300); // COMBINING GRAVE ACCENT
+        try t.print(0xFE0E); // VS15
+        try t.print(0xFE0F); // VS16
+        try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
+
+        // fullReset (RIS) must preserve the configured ambiguous-width setting
+        t.fullReset();
+        try testing.expect(t.east_asian_ambiguous_width);
+        try t.print(0x203B);
+        try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
+    }
 }
