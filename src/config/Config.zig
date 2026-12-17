@@ -505,6 +505,16 @@ language: ?[:0]const u8 = null,
 /// terminals. Only new terminals will use the new configuration.
 @"grapheme-width-method": GraphemeWidthMethod = .unicode,
 
+/// How to determine the cell width of East Asian Ambiguous characters
+/// (UAX #11, such as `※`, `①②③`, `←↑→`, and `□■`).
+///
+/// By default (`narrow`), these characters occupy 1 cell, matching POSIX
+/// `wcwidth`. Setting this to `wide` allocates 2 cells for ambiguous-width
+/// characters (excluding zero-width characters, Private Use Area glyphs,
+/// and box-drawing/block-element characters so TUI borders and prompts stay
+/// aligned).
+@"east-asian-ambiguous-width": EastAsianAmbiguousWidth = .narrow,
+
 /// FreeType load flags to enable. The format of this is a list of flags to
 /// enable separated by commas. If you prefix a flag with `no-` then it is
 /// disabled. If you omit a flag, its default value is used, so you must
@@ -9678,6 +9688,12 @@ pub const GraphemeWidthMethod = enum {
     unicode,
 };
 
+/// See east-asian-ambiguous-width
+pub const EastAsianAmbiguousWidth = enum {
+    narrow,
+    wide,
+};
+
 /// See alpha-blending
 pub const AlphaBlending = enum {
     native,
@@ -11017,6 +11033,36 @@ test "compatibility: window new-window" {
         try testing.expectEqual(
             MacOSDockDropBehavior.@"new-window",
             cfg.@"macos-dock-drop-behavior",
+        );
+    }
+}
+
+test "east-asian-ambiguous-width" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Default is narrow
+    {
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        try testing.expectEqual(
+            EastAsianAmbiguousWidth.narrow,
+            cfg.@"east-asian-ambiguous-width",
+        );
+    }
+
+    // Parses wide
+    {
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        var it: TestIterator = .{ .data = &.{
+            "--east-asian-ambiguous-width=wide",
+        } };
+        try cfg.loadIter(alloc, &it);
+        try cfg.finalize();
+        try testing.expectEqual(
+            EastAsianAmbiguousWidth.wide,
+            cfg.@"east-asian-ambiguous-width",
         );
     }
 }

@@ -11,6 +11,7 @@ pub fn get(cp: u21) Properties {
         .width_zero_in_grapheme = true,
         .grapheme_break = .other,
         .emoji_vs_base = false,
+        .ambiguous_width = false,
     };
 
     return .{
@@ -18,6 +19,7 @@ pub fn get(cp: u21) Properties {
         .width_zero_in_grapheme = uucode.get(.wcwidth_zero_in_grapheme, cp),
         .grapheme_break = uucode.get(.grapheme_break_no_control, cp),
         .emoji_vs_base = uucode.get(.is_emoji_vs_base, cp),
+        .ambiguous_width = uucode.get(.is_ambiguous_width, cp),
     };
 }
 
@@ -79,5 +81,40 @@ test "unicode props: tables match uucode" {
             std.log.warn("mismatch cp=U+{x} t={} uu={}", .{ cp, t.width, uu });
             try testing.expect(false);
         }
+    }
+}
+
+test "unicode props: ambiguous_width classification" {
+    const testing = std.testing;
+    const table = @import("props_table.zig").table;
+
+    // Ambiguous width characters that should widen in wide mode
+    const wide_candidates = [_]u21{
+        0x00B1, // ± PLUS-MINUS SIGN
+        0x00D7, // × MULTIPLICATION SIGN
+        0x203B, // ※ REFERENCE MARK
+        0x2192, // → RIGHTWARDS ARROW
+        0x2460, // ① CIRCLED DIGIT ONE
+        0x25A1, // □ WHITE SQUARE
+    };
+    for (wide_candidates) |cp| {
+        const p = table.get(cp);
+        try testing.expect(p.ambiguous_width);
+        try testing.expectEqual(@as(u2, 1), p.effectiveWidth(false));
+        try testing.expectEqual(@as(u2, 2), p.effectiveWidth(true));
+    }
+
+    // Characters that must remain non-ambiguous-wide
+    const excluded = [_]u21{
+        'A', // ASCII
+        0x0300, // COMBINING GRAVE ACCENT (zero-width)
+        0xFE0E, // VS15 (zero-width)
+        0xFE0F, // VS16 (zero-width)
+        0xE000, // PUA
+        0x2500, // BOX DRAWINGS LIGHT HORIZONTAL
+        0x2588, // FULL BLOCK
+    };
+    for (excluded) |cp| {
+        try testing.expect(!table.get(cp).ambiguous_width);
     }
 }
