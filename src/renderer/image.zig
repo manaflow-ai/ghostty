@@ -110,10 +110,14 @@ pub const State = struct {
     ///
     /// Any placements that have non-uploaded images are ignored. Any
     /// graphics API errors during drawing are also ignored.
+    ///
+    /// Images can be the first thing drawn in a render pass, so this binds
+    /// `uniforms` itself instead of relying on an earlier step.
     pub fn draw(
         self: *State,
         api: *GraphicsAPI,
         pipeline: GraphicsAPI.Pipeline,
+        uniforms: GraphicsAPI.Buffer(GraphicsAPI.shaders.Uniforms),
         pass: *GraphicsAPI.RenderPass,
         placement_type: DrawPlacements,
     ) void {
@@ -177,6 +181,7 @@ pub const State = struct {
 
             pass.step(.{
                 .pipeline = pipeline,
+                .uniforms = uniforms.buffer,
                 .buffers = &.{buf.buffer},
                 .textures = &.{texture},
                 .draw = .{
